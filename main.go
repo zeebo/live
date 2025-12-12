@@ -3,16 +3,21 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/cespare/fswatch"
+	"github.com/zeebo/blake3"
 )
 
 var (
 	dir        = flag.String("dir", ".", "watched directory")
+	glob       = flag.String("glob", "*", "file matcher")
 	build      = flag.String("build", "", "build command")
 	run        = flag.String("run", "", "run command")
 	quiescence = flag.Duration("quiescence", 100*time.Millisecond,
@@ -23,6 +28,11 @@ func logf(format string, args ...interface{}) {
 	fmt.Printf("--- %s\n", fmt.Sprintf(format, args...))
 }
 
+var (
+	hashes = map[string][32]byte{}
+	hasher = blake3.New()
+)
+
 func main() {
 	flag.Parse()
 	if *build == "" && *run == "" {
@@ -30,6 +40,14 @@ func main() {
 		flag.Usage()
 		os.Exit(1)
 	}
+
+	_ = filepath.Walk(*dir, func(path string, info fs.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		_ = matches([]string{path})
+		return nil
+	})
 
 	evs, errs, err := fswatch.Watch(*dir, *quiescence)
 	if err != nil {
@@ -45,7 +63,10 @@ func main() {
 	events:
 		for {
 			select {
-			case <-evs:
+			case files := <-evs:
+				if !matches(files) {
+					continue
+				}
 				break events
 			case err := <-errs:
 				logf("watch error: %v", err)
@@ -53,6 +74,40 @@ func main() {
 			time.Sleep(time.Second)
 		}
 	}
+}
+
+func contentsChanged(file string) bool {
+	fh, err := os.Open(file)
+	if err != nil {
+		return false
+	}
+	defer fh.Close()
+
+	hasher.Reset()
+	if _, err := io.Copy(hasher, fh); err != nil {
+		return false
+	}
+	var sum [32]byte
+	hasher.Sum(sum[:0])
+
+	got, ok := hashes[file]
+	hashes[file] = sum
+
+	return !ok || got != sum
+}
+
+func matches(files []string) (match bool) {
+	for _, file := range files {
+		if rel, err := filepath.Rel(*dir, file); err == nil {
+			file = rel
+		}
+		if ok, _ := filepath.Match(*glob, filepath.Base(file)); ok {
+			if contentsChanged(file) {
+				match = true
+			}
+		}
+	}
+	return match
 }
 
 func command(prog string, args ...string) *exec.Cmd {
@@ -85,11 +140,9 @@ func startRun() {
 	}
 
 	if running != nil {
-		if !running.ProcessState.Exited() {
-			logf("killing old run with pid=%d...", running.Process.Pid)
-			running.Process.Kill()
-			running.Wait()
-		}
+		logf("killing old run with pid=%d...", running.Process.Pid)
+		running.Process.Kill()
+		running.Wait()
 		running = nil
 		<-done
 	}
