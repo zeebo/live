@@ -98,9 +98,6 @@ func contentsChanged(file string) bool {
 
 func matches(files []string) (match bool) {
 	for _, file := range files {
-		if rel, err := filepath.Rel(*dir, file); err == nil {
-			file = rel
-		}
 		if ok, _ := filepath.Match(*glob, filepath.Base(file)); ok {
 			if contentsChanged(file) {
 				match = true
